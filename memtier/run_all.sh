@@ -43,6 +43,17 @@ case "$SERVER_TYPE" in
 		;;
 esac
 
+# Optional server I/O threads (io-threads): set e.g. IO_THREADS=4 to start each server with
+# --io-threads 4 --io-threads-do-reads yes. Leave unset for the stock single-threaded launch.
+# Intended with SERVER_CORE_PAIRS placement, so the I/O threads share the instance's core pair instead of
+# stealing vCPUs from neighbouring instances.
+IO_THREADS=${IO_THREADS:-}
+SERVER_IO_FLAGS=""
+if [[ -n $IO_THREADS && $IO_THREADS != 1 ]]; then
+	[[ $IO_THREADS =~ ^[0-9]+$ && $IO_THREADS -ge 2 ]] || { echo "Error: IO_THREADS must be an integer >= 2 (or 1/unset for no I/O threads)."; exit 1; }
+	SERVER_IO_FLAGS="--io-threads $IO_THREADS --io-threads-do-reads yes"
+fi
+
 # A '|'-separated SERVER_IP gives one server group per NIC (see placement.sh); SSH and host setup use the first IP.
 IFS='|' read -ra SERVER_IPS <<< "$SERVER_IP"
 SERVER_IP=${SERVER_IPS[0]}
@@ -428,7 +439,7 @@ do
 		fi
 		slot=$(server_slot $instances)
 		echo -e "starting $SERVER_TYPE server $instances: $slot"
-		cmd="$slot $REDIS_PATH/src/$SERVER_BINARY $REDIS_PATH/$SERVER_CONF_FILE --logfile $REDIS_PATH/log/server_${port}.log --port ${port} --save \"\" "
+				cmd="$slot $REDIS_PATH/src/$SERVER_BINARY $REDIS_PATH/$SERVER_CONF_FILE --logfile $REDIS_PATH/log/server_${port}.log --port ${port} --save \"\" ${SERVER_IO_FLAGS} "
 		echo -e $cmd
 
 		#NOTE: Do not start the Redis servers using SSH if they are not remote.
