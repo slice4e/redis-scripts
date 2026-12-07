@@ -19,7 +19,7 @@ expand_list(){
 # Sets SLOTS (launch prefix per process, used round-robin), SLOT_CPUS (vCPUs the processes can run on) and
 # SLOT_NODES (the NUMA nodes of those vCPUs).
 placement(){
-	local role=$1 run=$2 nodes=$3 cores=$4 pairs=$5 n c map sibs
+	local role=$1 run=$2 nodes=$3 cores=$4 pairs=$5 n c s x map sibs
 	SLOTS=(); SLOT_CPUS=""; SLOT_NODES=""
 	if [[ (-n $nodes && -n $cores) || (-n $pairs && (-n $nodes || -n $cores)) || (-z $nodes && -z $cores && -z $pairs) ]]; then
 		echo "Error: set exactly one of ${role}_NODES, ${role}_CORES and ${role}_CORE_PAIRS."
@@ -27,8 +27,6 @@ placement(){
 	fi
 	# "<vCPU> <node>" for every vCPU of the host
 	map=$($run 'for d in /sys/devices/system/cpu/cpu[0-9]*/node[0-9]*; do c=${d%/node*}; echo ${c##*cpu} ${d##*node}; done' | tr -d '\r')
-	# "<vCPU> <vCPU>:<sibling vCPUs>" for every vCPU of the host
-	sibs=$($run 'for f in /sys/devices/system/cpu/cpu[0-9]*/topology/thread_siblings_list; do c=${f%/topology*}; echo ${c##*cpu} $(cat $f); done' | tr -d '\r')
 	if [[ -n $nodes ]]; then
 		for n in $(expand_list $nodes); do
 			c=$(awk -v n=$n '$2==n{print $1}' <<< "$map" | sort -n | xargs)
@@ -37,12 +35,20 @@ placement(){
 			SLOT_CPUS+=" $c"
 		done
 	elif [[ -n $pairs ]]; then
+		# "<vCPU> <sibling list>" for every vCPU of the host; the list may use ranges ("2-3") or commas ("0,64")
+		sibs=$($run 'for f in /sys/devices/system/cpu/cpu[0-9]*/topology/thread_siblings_list; do c=${f%/topology*}; echo ${c##*cpu} $(cat $f); done' | tr -d '\r')
 		for c in $(expand_list $pairs); do
 			s=$(awk -v c=$c '$1==c{print $2}' <<< "$sibs")
-			[[ -z $s ]] && { echo "Error: vCPU $c in ${role}_CORE_PAIRS does not exist."; exit 1; }
 			n=$(awk -v c=$c '$1==c{print $2}' <<< "$map")
-			SLOTS+=("numactl -m $n taskset -c $s")
-			SLOT_CPUS+=" ${s//,/ }"
+			[[ -z $s || -z $n ]] && { echo "Error: vCPU $c in ${role}_CORE_PAIRS does not exist."; exit 1; }
+			s=$(expand_list $s)
+			[[ $(wc -w <<< "$s") -ne 2 ]] && { echo "Error: vCPU $c in ${role}_CORE_PAIRS is on a core with hardware threads '$s', not exactly 2 (is SMT on?)."; exit 1; }
+			# List one vCPU per physical core: either sibling selects the pair, so a second one would double-book it
+			for x in $s; do
+				[[ " $SLOT_CPUS " == *" $x "* ]] && { echo "Error: ${role}_CORE_PAIRS lists the physical core of vCPUs ${s// /,} twice; list one vCPU per core."; exit 1; }
+			done
+			SLOTS+=("numactl -m $n taskset -c ${s// /,}")
+			SLOT_CPUS+=" $s"
 		done
 	elif [[ $cores == all ]]; then
 		SLOTS=("")
@@ -70,7 +76,7 @@ place_servers_and_memtier(){
 	local run=$1 per_client=$2 c g var n mcores
 	[[ ${#SERVER_IPS[@]} -eq 0 ]] && SERVER_IPS=("$SERVER_IP")
 	NUM_GROUPS=${#SERVER_IPS[@]}
-		for var in SERVER_NODES SERVER_CORES SERVER_CORE_PAIRS MEMTIER_NODES MEMTIER_CORES; do
+	for var in SERVER_NODES SERVER_CORES SERVER_CORE_PAIRS MEMTIER_NODES MEMTIER_CORES; do
 		n=$(awk -F'|' '{print NF}' <<< "${!var}")
 		if [[ -n ${!var} && $n -ne $NUM_GROUPS ]]; then
 			echo "Error: $var has $n '|'-separated entries, but SERVER_IP has $NUM_GROUPS."
@@ -80,7 +86,12 @@ place_servers_and_memtier(){
 	SERVER_SLOTS=(); SERVER_SLOT_START=(); SERVER_SLOT_COUNT=(); GROUP_CPUS=(); GROUP_NODES=(); CPUS=""
 	MEMTIER_SLOTS=(); MEMTIER_SLOT_START=(); MEMTIER_SLOT_COUNT=(); GROUP_MEMTIER_CPUS=(); MEMTIER_CPUS=""
 	for ((g = 0; g < NUM_GROUPS; g++)); do
-			placement SERVER "$run" "$(group_field "$SERVER_NODES" $g)" "$(group_field "$SERVER_CORES" $g)" "$(group_field "$SERVER_CORE_PAIRS" $g)"
+		placement SERVER "$run" "$(group_field "$SERVER_NODES" $g)" "$(group_field "$SERVER_CORES" $g)" "$(group_field "$SERVER_CORE_PAIRS" $g)"
+		if [[ -n $(group_field "$SERVER_CORE_PAIRS" $g) ]]; then
+			for c in $SLOT_CPUS; do
+				[[ " $CPUS " == *" $c "* ]] && { echo "Error: SERVER_CORE_PAIRS gives vCPU $c to more than one '|'-separated group."; exit 1; }
+			done
+		fi
 		SERVER_SLOT_START+=(${#SERVER_SLOTS[@]}); SERVER_SLOT_COUNT+=(${#SLOTS[@]}); SERVER_SLOTS+=("${SLOTS[@]}")
 		GROUP_CPUS+=("$SLOT_CPUS"); GROUP_NODES+=("$SLOT_NODES"); CPUS+=" $SLOT_CPUS"
 		mcores=$(group_field "$MEMTIER_CORES" $g)
@@ -90,8 +101,8 @@ place_servers_and_memtier(){
 		[[ $NUM_GROUPS -gt 1 ]] && echo "Group $g (${SERVER_IPS[$g]}): Redis server vCPUs: ${GROUP_CPUS[$g]}; memtier vCPUs: $SLOT_CPUS"
 		# Servers alternate between the groups, so a group gets at most ceil(n / NUM_GROUPS) of any n servers
 		n=$(( (NUM_SERVERS - g + NUM_GROUPS - 1) / NUM_GROUPS ))
-			if [[ -n $(group_field "$SERVER_CORES" $g)$(group_field "$SERVER_CORE_PAIRS" $g) && ${SERVER_SLOT_COUNT[$g]} -lt $n ]]; then
-				echo "SERVER_CORES/SERVER_CORE_PAIRS list ${SERVER_SLOT_COUNT[$g]} entries for group $g, fewer than its $n Redis servers."
+		if [[ -n $(group_field "$SERVER_CORES" $g)$(group_field "$SERVER_CORE_PAIRS" $g) && ${SERVER_SLOT_COUNT[$g]} -lt $n ]]; then
+			echo "SERVER_CORES/SERVER_CORE_PAIRS list ${SERVER_SLOT_COUNT[$g]} entries for group $g, fewer than its $n Redis servers."
 			exit 1
 		fi
 		n=$(( (per_client + NUM_GROUPS - 1) / NUM_GROUPS ))

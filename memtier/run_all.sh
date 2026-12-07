@@ -31,11 +31,13 @@ case "$SERVER_TYPE" in
 		SERVER_BINARY=redis-server
 		SERVER_REPO=https://github.com/redis/redis.git
 		SERVER_CONF_FILE=redis.conf
+		IO_THREADS_MAX=128	# redis src/config.c io-threads bound
 		;;
 	valkey)
 		SERVER_BINARY=valkey-server
 		SERVER_REPO=https://github.com/valkey-io/valkey.git
 		SERVER_CONF_FILE=valkey.conf
+		IO_THREADS_MAX=256	# valkey IO_THREADS_MAX_NUM
 		;;
 	*)
 		echo "Error: Unknown SERVER_TYPE '$SERVER_TYPE'. Must be 'redis' or 'valkey'."
@@ -50,7 +52,12 @@ esac
 IO_THREADS=${IO_THREADS:-}
 SERVER_IO_FLAGS=""
 if [[ -n $IO_THREADS && $IO_THREADS != 1 ]]; then
-	[[ $IO_THREADS =~ ^[0-9]+$ && $IO_THREADS -ge 2 ]] || { echo "Error: IO_THREADS must be an integer >= 2 (or 1/unset for no I/O threads)."; exit 1; }
+	# Decimal only (no leading zero: bash reads 08 as octal), bounded by the server's own limit, so a bad value
+	# fails here instead of every server exiting at startup while the start loop below waits for them forever.
+	if ! [[ $IO_THREADS =~ ^[1-9][0-9]{0,2}$ ]] || (( IO_THREADS < 2 || IO_THREADS > IO_THREADS_MAX )); then
+		echo "Error: IO_THREADS must be an integer from 2 to $IO_THREADS_MAX for $SERVER_TYPE (or 1/unset for no I/O threads)."
+		exit 1
+	fi
 	SERVER_IO_FLAGS="--io-threads $IO_THREADS --io-threads-do-reads yes"
 fi
 
@@ -439,7 +446,7 @@ do
 		fi
 		slot=$(server_slot $instances)
 		echo -e "starting $SERVER_TYPE server $instances: $slot"
-				cmd="$slot $REDIS_PATH/src/$SERVER_BINARY $REDIS_PATH/$SERVER_CONF_FILE --logfile $REDIS_PATH/log/server_${port}.log --port ${port} --save \"\" ${SERVER_IO_FLAGS} "
+		cmd="$slot $REDIS_PATH/src/$SERVER_BINARY $REDIS_PATH/$SERVER_CONF_FILE --logfile $REDIS_PATH/log/server_${port}.log --port ${port} --save \"\" ${SERVER_IO_FLAGS} "
 		echo -e $cmd
 
 		#NOTE: Do not start the Redis servers using SSH if they are not remote.
