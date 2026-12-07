@@ -7,10 +7,16 @@ REDIS_BRANCH=8.10.2   	# Branch/tag to install in case it is not already install
 REDIS_PATH=$HOME_DIR/redis-$REDIS_BRANCH  # one directory per version, so versions install side by side
 # REDIS_BUILD_FLAGS='REDIS_CFLAGS="-fno-plt" REDIS_LDFLAGS="-fno-plt"'  # if building redis, we can pass build flags
 RDB_PATH=$REDIS_PATH
-# Placement: set exactly one of SERVER_NODES / SERVER_CORES (same rule for MEMTIER_NODES / MEMTIER_CORES below).
+#IO_THREADS=4            # start each server with --io-threads 4 --io-threads-do-reads yes (unset/1 = off).
+                        # Pair with SERVER_CORE_PAIRS so the I/O threads share the instance's core pair.
+# Placement: set exactly one of SERVER_NODES / SERVER_CORES / SERVER_CORE_PAIRS (same rule for
+# MEMTIER_NODES / MEMTIER_CORES below).
 # Lists accept ranges. Find the NUMA nodes and their vCPUs with: lscpu | grep NUMA
 SERVER_NODES=0          # each Redis server is bound to one whole NUMA node, round-robin over the list
 #SERVER_CORES=0-31,64-95 # instead: one Redis server per listed vCPU
+#SERVER_CORE_PAIRS=0-31,64-95 # instead: one Redis server per listed physical core, pinned to both of its
+                             # hyperthread vCPUs (use with IO_THREADS below, so the I/O threads stay inside
+                             # the instance's core pair instead of stealing vCPUs from other instances)
 START_PORT=9000
 NUM_SERVERS=36 # Each Redis server contributes about 20GB of memory capacity. Verify with top
 
